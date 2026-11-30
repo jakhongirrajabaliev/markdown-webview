@@ -51,3 +51,37 @@ struct ContentView: View {
     }
 }
 ```
+
+### Highlight Ranges
+
+Color parts of the text (for example mistakes) without losing the markdown formatting.
+Ranges are UTF-16 ranges in the **markdown source**, so you can search the raw string:
+
+```swift
+let markdown = "## Report\n\nNature **are** the foundation of all life."
+let range = (markdown as NSString).range(of: "are")
+
+MarkdownWebView(
+    markdown,
+    fontSize: 17,
+    highlights: [MarkdownHighlight(range: range, color: UIColor.systemRed)]
+)
+.onTap { highlightIndex in
+    // index in `highlights` of the tapped highlight, or nil for plain text
+}
+```
+
+`MarkdownHighlight(range:color:darkColor:)` also takes CSS color strings.
+
+### Copy as Formatted Text
+
+`MarkdownPasteboard` copies markdown the way it is displayed, so it pastes into Notes, Mail
+or Pages with headings, bold text, lists and tables instead of raw `#`, `**` and `|`:
+
+```swift
+MarkdownPasteboard.copy(markdown)
+```
+
+The pasteboard gets HTML and RTF for apps that support formatted text, and the markdown
+source as plain text. Call `MarkdownPasteboard.warmUp()` earlier (optional) to make the
+first copy instant, or `MarkdownPasteboard.html(from:completion:)` to get the HTML only.

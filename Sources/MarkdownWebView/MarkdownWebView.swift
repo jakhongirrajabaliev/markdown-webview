@@ -3,8 +3,10 @@ import WebKit
 
 #if os(macOS)
     typealias PlatformViewRepresentable = NSViewRepresentable
+    typealias PlatformGestureRecognizerDelegate = NSGestureRecognizerDelegate
 #elseif os(iOS)
     typealias PlatformViewRepresentable = UIViewRepresentable
+    typealias PlatformGestureRecognizerDelegate = UIGestureRecognizerDelegate
 #endif
 
 #if !os(visionOS)
@@ -16,6 +18,8 @@ import WebKit
         let renderedContentHandler: ((String) -> Void)?
         let enableBenchmarking: Bool
         let fontSize: CGFloat
+        let highlights: [MarkdownHighlight]
+        let tapHandler: ((Int?) -> Void)?
         let loggingTag = String(
             (0..<5).map { _ in
                 "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789".randomElement()!
@@ -97,33 +101,42 @@ import WebKit
             return htmlString
         }()
 
+        /// - Parameter highlights: Ranges of `markdownContent` (the markdown source) to draw
+        ///   in another color, e.g. mistakes. The formatting of the text is kept.
         public init(
             _ markdownContent: String,
             customStylesheet: String? = nil,
             fontSize: CGFloat = 15,
+            highlights: [MarkdownHighlight] = [],
             enableBenchmarking: Bool = false
         ) {
             self.markdownContent = markdownContent
             self.customStylesheet = customStylesheet
             self.fontSize = fontSize
+            self.highlights = highlights
             self.enableBenchmarking = enableBenchmarking
             linkActivationHandler = nil
             renderedContentHandler = nil
+            tapHandler = nil
         }
 
         init(
             _ markdownContent: String,
             customStylesheet: String?,
             fontSize: CGFloat = 15,
+            highlights: [MarkdownHighlight] = [],
             linkActivationHandler: ((URL) -> Void)?,
             renderedContentHandler: ((String) -> Void)?,
+            tapHandler: ((Int?) -> Void)? = nil,
             enableBenchmarking: Bool
         ) {
             self.markdownContent = markdownContent
             self.customStylesheet = customStylesheet
             self.fontSize = fontSize
+            self.highlights = highlights
             self.linkActivationHandler = linkActivationHandler
             self.renderedContentHandler = renderedContentHandler
+            self.tapHandler = tapHandler
             self.enableBenchmarking = enableBenchmarking
         }
 
@@ -137,6 +150,7 @@ import WebKit
             public func makeUIView(context: Context) -> CustomWebView {
                 let view = context.coordinator.platformView
                 view.fontSize = fontSize // Set the initial font size
+                context.coordinator.updateTapHandling()
                 return view
             }
         #endif
@@ -149,8 +163,10 @@ import WebKit
             platformView.evaluateJavaScript(js, completionHandler: nil)
             
             // Only update content if it changed
-            if platformView.lastMarkdownContent != markdownContent {
-                platformView.updateMarkdownContent(markdownContent)
+            if platformView.lastMarkdownContent != markdownContent
+                || platformView.lastHighlights != highlights
+            {
+                platformView.updateMarkdownContent(markdownContent, highlights: highlights)
             }
         }
 
@@ -161,33 +177,55 @@ import WebKit
         #elseif os(iOS)
             public func updateUIView(_ uiView: CustomWebView, context: Context) {
                 context.coordinator.parent = self
+                context.coordinator.updateTapHandling()
                 uiView.fontSize = fontSize  // Use uiView instead of platformView
-                uiView.updateMarkdownContent(markdownContent)
+                uiView.updateMarkdownContent(markdownContent, highlights: highlights)
             }
         #endif
 
         public func onLinkActivation(_ linkActivationHandler: @escaping (URL) -> Void) -> Self {
             .init(
                 markdownContent, customStylesheet: customStylesheet,
+                fontSize: fontSize, highlights: highlights,
                 linkActivationHandler: linkActivationHandler,
                 renderedContentHandler: renderedContentHandler,
+                tapHandler: tapHandler,
                 enableBenchmarking: enableBenchmarking)
         }
 
         public func onRendered(_ renderedContentHandler: @escaping (String) -> Void) -> Self {
             .init(
                 markdownContent, customStylesheet: customStylesheet,
+                fontSize: fontSize, highlights: highlights,
                 linkActivationHandler: linkActivationHandler,
                 renderedContentHandler: renderedContentHandler,
+                tapHandler: tapHandler,
                 enableBenchmarking: enableBenchmarking)
         }
 
-        public class Coordinator: NSObject, WKNavigationDelegate, WKScriptMessageHandler {
+        /// Calls `tapHandler` on a single tap (iOS). The argument is the index, in `highlights`,
+        /// of the highlight under the finger, or `nil` when plain text was tapped.
+        public func onTap(_ tapHandler: @escaping (Int?) -> Void) -> Self {
+            .init(
+                markdownContent, customStylesheet: customStylesheet,
+                fontSize: fontSize, highlights: highlights,
+                linkActivationHandler: linkActivationHandler,
+                renderedContentHandler: renderedContentHandler,
+                tapHandler: tapHandler,
+                enableBenchmarking: enableBenchmarking)
+        }
+
+        public class Coordinator: NSObject, WKNavigationDelegate, WKScriptMessageHandler,
+            PlatformGestureRecognizerDelegate
+        {
             var parent: MarkdownWebView
             let platformView: CustomWebView
             var startTime: CFAbsoluteTime?
             private var timerStartTimes: [String: Double] = [:]
             private var swiftBenchmarks: [String: CFAbsoluteTime] = [:]
+            #if os(iOS)
+                private var tapRecognizer: UITapGestureRecognizer?
+            #endif
 
             init(parent: MarkdownWebView) {
                 self.parent = parent
@@ -260,6 +298,37 @@ import WebKit
                 }
             }
 
+            /// Installs the single-tap recognizer the first time a tap handler is set.
+            func updateTapHandling() {
+                #if os(iOS)
+                    guard parent.tapHandler != nil, tapRecognizer == nil else { return }
+                    let tap = UITapGestureRecognizer(target: self, action: #selector(handleTap(_:)))
+                    tap.cancelsTouchesInView = false
+                    tap.delaysTouchesEnded = false
+                    tap.delegate = self
+                    platformView.addGestureRecognizer(tap)
+                    tapRecognizer = tap
+                #endif
+            }
+
+            #if os(iOS)
+                @objc private func handleTap(_ gesture: UITapGestureRecognizer) {
+                    guard gesture.state == .ended, parent.tapHandler != nil else { return }
+                    let point = gesture.location(in: platformView)
+                    platformView.evaluateJavaScript(
+                        "window.highlightIndexAtPoint(\(point.x), \(point.y))"
+                    ) { [weak self] result, _ in
+                        let index = (result as? NSNumber)?.intValue ?? -1
+                        self?.parent.tapHandler?(index >= 0 ? index : nil)
+                    }
+                }
+
+                public func gestureRecognizer(
+                    _: UIGestureRecognizer,
+                    shouldRecognizeSimultaneouslyWith _: UIGestureRecognizer
+                ) -> Bool { true }
+            #endif
+
             public func webView(_ webView: WKWebView, didFinish _: WKNavigation!) {
                 if parent.enableBenchmarking {
                     swiftBenchmarks["WebView Did Finish"] = CFAbsoluteTimeGetCurrent()
@@ -270,7 +339,11 @@ import WebKit
                 // Render the newest content: chunks that arrived while the HTML
                 // was still loading were only stored, never executed.
                 let view = webView as! CustomWebView
-                view.updateMarkdownContent(view.hasPendingContent ? view.lastMarkdownContent : parent.markdownContent)
+                if view.hasPendingContent {
+                    view.updateMarkdownContent(view.lastMarkdownContent, highlights: view.lastHighlights)
+                } else {
+                    view.updateMarkdownContent(parent.markdownContent, highlights: parent.highlights)
+                }
             }
 
             public func webView(_: WKWebView, decidePolicyFor navigationAction: WKNavigationAction)
@@ -323,7 +396,7 @@ import WebKit
                         let renderedContent = String(
                             data: renderedContentBase64EncodedData, encoding: .utf8)
                     else { return }
-                    renderedContentHandler(renderedContent)
+                    renderedContentHandler(MarkdownHighlightMarkers.strip(renderedContent))
 
                 case "copyToPasteboard":
                     guard let base64EncodedString = message.body as? String else { return }
@@ -366,6 +439,7 @@ import WebKit
             var contentHeight: CGFloat = 0
             var fontSize: CGFloat = 15
             var lastMarkdownContent: String = ""
+            var lastHighlights: [MarkdownHighlight] = []
             var hasPendingContent = false
             override public var intrinsicContentSize: CGSize {
                 .init(width: super.intrinsicContentSize.width, height: contentHeight)
@@ -423,8 +497,11 @@ import WebKit
                 }
             #endif
 
-            func updateMarkdownContent(_ markdownContent: String) {
+            func updateMarkdownContent(
+                _ markdownContent: String, highlights: [MarkdownHighlight] = []
+            ) {
                 lastMarkdownContent = markdownContent
+                lastHighlights = highlights
                 // Page still loading: window.updateWithMarkdownContentBase64Encoded is undefined,
                 // so defer until didFinish instead of silently dropping this update.
                 if isLoading {
@@ -432,19 +509,32 @@ import WebKit
                     return
                 }
                 hasPendingContent = false
+                // Highlights travel inside the markdown as invisible markers (see MarkdownHighlight).
+                let annotatedContent = MarkdownHighlightMarkers.annotate(
+                    markdownContent, with: highlights)
                 guard
-                    let markdownContentBase64Encoded = markdownContent.data(using: .utf8)?
+                    let markdownContentBase64Encoded = annotatedContent.data(using: .utf8)?
                         .base64EncodedString()
                 else { return }
-                
+                let highlightColors: [[String: String]] = highlights.map { highlight in
+                    var color = ["light": highlight.color]
+                    if let darkColor = highlight.darkColor { color["dark"] = darkColor }
+                    return color
+                }
+
                 // First update the font size
                 let js = """
-                document.getElementById('markdown-rendered').style.fontSize = '\(fontSize)px';
-                window.updateWithMarkdownContentBase64Encoded(`\(markdownContentBase64Encoded)`);
+                document.getElementById('markdown-rendered').style.fontSize = fontSize + 'px';
+                window.updateWithMarkdownContentBase64Encoded(content, highlightColors);
                 """
-                
+
                 callAsyncJavaScript(
                     js,
+                    arguments: [
+                        "fontSize": Double(fontSize),
+                        "content": markdownContentBase64Encoded,
+                        "highlightColors": highlightColors,
+                    ],
                     in: nil, in: .page, completionHandler: nil)
             }
         }

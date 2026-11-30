@@ -86,6 +86,17 @@
     #markdown-rendered {
       font-size: FONT_SIZE_PLACEHOLDERpx;
     }
+
+    /* Colored ranges set from Swift (MarkdownHighlight). */
+    .mdwv-hl {
+      color: var(--mdwv-hl-light);
+    }
+
+    @media (prefers-color-scheme: dark) {
+      .mdwv-hl {
+        color: var(--mdwv-hl-dark, var(--mdwv-hl-light));
+      }
+    }
   </style>
 </head>
 
@@ -96,24 +107,94 @@
     const markdownIt = window.markdownit();
     console.timeEnd('Script Execution - Markdown Setup');
 
-      const markdownRenderedElement = document.getElementById('markdown-rendered');
-    window.updateWithMarkdownContentBase64Encoded = (markdownContentBase64Encoded) => {
-      console.time('Markdown Processing - Decoding');
-      const markdownContent = decodeURIComponent(atob(markdownContentBase64Encoded).split('').map(c => '%' + ('00' + c.charCodeAt(0).toString(16)).slice(-2)).join(''));
-      console.timeEnd('Markdown Processing - Decoding');
-      console.time('Markdown Processing - Rendering');
-      const renderedContent = markdownIt.render(markdownContent);
-      console.timeEnd('Markdown Processing - Rendering');
-      console.time('DOM Manipulation - Preparation');
-      const tempElement = document.createElement('div');
-      tempElement.innerHTML = renderedContent;
+    const markdownRenderedElement = document.getElementById('markdown-rendered');
 
-      tempElement.querySelectorAll('li > p').forEach(pTag => {
+    const decodeBase64UTF8 = (base64) => decodeURIComponent(atob(base64).split('').map(c => '%' + ('00' + c.charCodeAt(0).toString(16)).slice(-2)).join(''));
+
+    // Markdown -> DOM, shared by the visible view and the pasteboard export.
+    const renderMarkdownToElement = (markdownContent) => {
+      const element = document.createElement('div');
+      element.innerHTML = markdownIt.render(markdownContent);
+      element.querySelectorAll('li > p').forEach(pTag => {
         const li = pTag.parentNode;
         while (pTag.firstChild) li.insertBefore(pTag.firstChild, pTag);
         pTag.remove();
       });
-      console.timeEnd('DOM Manipulation - Preparation');
+      return element;
+    };
+
+    // Highlight markers written by Swift (see MarkdownHighlightMarkers):
+    // U+E100 + index opens highlight `index`, U+E000 closes it.
+    const HIGHLIGHT_END = 0xE000;
+    const HIGHLIGHT_START = 0xE100;
+    const HIGHLIGHT_LAST = 0xF8FF;
+    const highlightMarkerPattern = /[-]/;
+    const highlightMarkerPatternGlobal = /[-]/g;
+
+    const applyHighlights = (root, colors) => {
+      const walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT);
+      const textNodes = [];
+      while (walker.nextNode()) textNodes.push(walker.currentNode);
+
+      let open = -1; // index of the highlight that is open; it may continue in the next text node
+      for (const node of textNodes) {
+        const text = node.nodeValue;
+        if (open < 0 && !highlightMarkerPattern.test(text)) continue;
+
+        const fragment = document.createDocumentFragment();
+        let buffer = '';
+        const flush = () => {
+          if (!buffer) return;
+          const color = open >= 0 ? colors[open] : null;
+          if (color && buffer.trim()) {
+            const span = document.createElement('span');
+            span.className = 'mdwv-hl';
+            span.dataset.highlightIndex = String(open);
+            span.style.setProperty('--mdwv-hl-light', color.light);
+            if (color.dark) span.style.setProperty('--mdwv-hl-dark', color.dark);
+            span.textContent = buffer;
+            fragment.appendChild(span);
+          } else {
+            fragment.appendChild(document.createTextNode(buffer));
+          }
+          buffer = '';
+        };
+        for (let i = 0; i < text.length; i++) {
+          const code = text.charCodeAt(i);
+          if (code === HIGHLIGHT_END) {
+            flush();
+            open = -1;
+          } else if (code >= HIGHLIGHT_START && code <= HIGHLIGHT_LAST) {
+            flush();
+            open = code - HIGHLIGHT_START;
+          } else {
+            buffer += text[i];
+          }
+        }
+        flush();
+        node.parentNode.replaceChild(fragment, node);
+      }
+
+      // Markers that ended up in attributes (link targets, code copy buttons).
+      root.querySelectorAll('*').forEach(element => {
+        for (const attribute of Array.from(element.attributes)) {
+          if (highlightMarkerPattern.test(attribute.value)) {
+            element.setAttribute(attribute.name, attribute.value.replace(highlightMarkerPatternGlobal, ''));
+          }
+        }
+      });
+    };
+
+    window.updateWithMarkdownContentBase64Encoded = (markdownContentBase64Encoded, highlightColors) => {
+      console.time('Markdown Processing - Decoding');
+      const markdownContent = decodeBase64UTF8(markdownContentBase64Encoded);
+      console.timeEnd('Markdown Processing - Decoding');
+      console.time('Markdown Processing - Rendering');
+      const tempElement = renderMarkdownToElement(markdownContent);
+      if (highlightMarkerPattern.test(markdownContent)) {
+        applyHighlights(tempElement, highlightColors || []);
+      }
+      console.timeEnd('Markdown Processing - Rendering');
 
       console.time('DOM Manipulation - Morphing');
       window.morphdom(markdownRenderedElement, tempElement, {
@@ -127,6 +208,24 @@
       });
       console.timeEnd('DOM Manipulation - Morphing');
       window.webkit.messageHandlers.renderedContentHandler.postMessage(markdownContentBase64Encoded);
+    };
+
+    // Clean HTML for the pasteboard: the same rendering, without the page's own controls.
+    window.renderMarkdownToHTMLBase64Encoded = (markdownContentBase64Encoded) => {
+      const element = renderMarkdownToElement(decodeBase64UTF8(markdownContentBase64Encoded));
+      element.querySelectorAll('.copy-code-button').forEach(button => button.remove());
+      element.querySelectorAll('.code-block-wrapper').forEach(wrapper => {
+        while (wrapper.firstChild) wrapper.parentNode.insertBefore(wrapper.firstChild, wrapper);
+        wrapper.remove();
+      });
+      return element.innerHTML;
+    };
+
+    // Index of the highlight at a point of the page, or -1.
+    window.highlightIndexAtPoint = (x, y) => {
+      const element = document.elementFromPoint(x, y);
+      const highlight = element && element.closest ? element.closest('.mdwv-hl') : null;
+      return highlight ? Number(highlight.dataset.highlightIndex) : -1;
     };
 
     console.time('Script Execution - Resize Observer');
