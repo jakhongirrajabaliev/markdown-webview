@@ -96,7 +96,7 @@ import WebKit
                     with: defaultStylesheet + "\n" + "\n" + githubMarkdownCSS
                         + "\n" + katexCSS + "\n" + texmathCSS
                 )
-                .replacingOccurrences(of: "CUSTOM_STYLE_PLACEHOLDER", with: "")
+            // CUSTOM_STYLE_PLACEHOLDER stays in: each view replaces it with its `customStylesheet`.
 
             return htmlString
         }()
