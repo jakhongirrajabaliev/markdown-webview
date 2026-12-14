@@ -99,21 +99,8 @@
       }
     }
 
-    /* Words added by a stream fade in (see the Streaming part of the script). */
-    @keyframes mdwv-fresh {
-      from { opacity: 0; }
-      to { opacity: 1; }
-    }
-
-    .mdwv-fresh {
-      animation: mdwv-fresh 200ms ease-out both;
-    }
-
-    @media (prefers-reduced-motion: reduce) {
-      .mdwv-fresh {
-        animation: none;
-      }
-    }
+    /* Words added by a stream fade in: the script writes their opacity for every frame (see the
+       Streaming part of the script), so the fade does not depend on which elements are kept. */
   </style>
   <!-- The app's own rules (customStylesheet), after the defaults so they win. -->
   <style>CUSTOM_STYLE_PLACEHOLDER</style>
@@ -239,16 +226,24 @@
     //    table from its first cell and an opened ** never shows as two stars;
     //  - it fades in the words it adds.
     // The last call (isFinal) shows what is left and then draws the text exactly as it was received.
-    const FRESH_FADE = 200; // ms, the length of the `mdwv-fresh` animation
+    const FRESH_FADE = 200; // ms, how long added words take to fade in
+    // How visible text is that was added `age` ms ago. A function of time alone: a CSS animation
+    // starts again whenever its element is replaced or moved by a redraw, which made text that was
+    // already shown go pale again.
+    const freshOpacity = (age) => {
+      const progress = Math.min(1, Math.max(0, age / FRESH_FADE));
+      return (1 - (1 - progress) * (1 - progress)).toFixed(3);
+    };
     const stream = {
       pacer: window.MarkdownStreaming.createPacer(),
       isActive: false,
+      isEnding: false,      // the whole text is shown; its last words are still fading in
+      showsAtOnce: false,   // the page is hidden: text is shown without fading in
       frame: 0,
       lastFrameTime: 0,
       fades: [],            // { start, end, born }: ranges of the visible text that are fading in
       visibleLength: 0,
       hasShownText: false,
-      cleanUp: 0,
       reportedHeight: 0,
       stats: null,
     };
@@ -261,12 +256,7 @@
 
     const morphInto = (element) => {
       window.morphdom(markdownRenderedElement, element, {
-        // The fading spans carry an id, so a span stays the same element from frame to frame and
-        // its animation runs on; only a span that is new starts from the delay written for it.
         onBeforeElUpdated: function (fromEl, toEl) {
-          if (toEl.classList.contains('mdwv-fresh') && fromEl.classList.contains('mdwv-fresh')) {
-            toEl.setAttribute('style', fromEl.getAttribute('style') || '');
-          }
           return !fromEl.isEqualNode(toEl);
         },
         childrenOnly: true
@@ -293,8 +283,12 @@
         }
         length += node.nodeValue.length;
       }
-      if (length > stream.visibleLength) stream.fades.push({ start: stream.visibleLength, end: length, born: now });
-      stream.visibleLength = length;
+      // Only text beyond what was ever shown is new: the shown part can get a little shorter for
+      // a frame (Markdown that is still open), and growing back must not fade it in again.
+      if (length > stream.visibleLength) {
+        if (!stream.showsAtOnce) stream.fades.push({ start: stream.visibleLength, end: length, born: now });
+        stream.visibleLength = length;
+      }
       stream.fades = stream.fades.filter(fade => now - fade.born < FRESH_FADE && fade.start < length);
       if (!stream.fades.length || prefersReducedMotion.matches) return;
 
@@ -302,7 +296,7 @@
         const fade = stream.fades.find(candidate => candidate.start <= start && start < candidate.end);
         if (!fade) continue;
         block.classList.add('mdwv-fresh');
-        block.style.animationDelay = `-${Math.max(0, Math.round(now - fade.born))}ms`;
+        block.style.opacity = freshOpacity(now - fade.born);
       }
 
       const firstFresh = stream.fades[0].start;
@@ -310,6 +304,8 @@
         const text = node.nodeValue;
         const end = offset + text.length;
         if (end <= firstFresh) continue;
+        // Inside a block that fades as a whole the words have the opacity of the block.
+        if (node.parentElement.closest('.mdwv-fresh')) continue;
         const fragment = document.createDocumentFragment();
         let cursor = offset;
         for (const fade of stream.fades) {
@@ -319,8 +315,7 @@
           if (from > cursor) fragment.appendChild(document.createTextNode(text.slice(cursor - offset, from - offset)));
           const span = document.createElement('span');
           span.className = 'mdwv-fresh';
-          span.id = `mdwv-fresh-${Math.round(fade.born)}-${from}`;
-          span.style.animationDelay = `-${Math.max(0, Math.round(now - fade.born))}ms`;
+          span.style.opacity = freshOpacity(now - fade.born);
           span.textContent = text.slice(from - offset, to - offset);
           fragment.appendChild(span);
           cursor = to;
@@ -354,39 +349,48 @@
       }
     };
 
+    // The whole text is shown: the app is told at once, the page keeps drawing frames until the
+    // last words have faded in (`endStream`).
     const finishStream = () => {
-      const text = stream.pacer.target;
-      stream.isActive = false;
+      if (stream.isEnding) return;
+      stream.isEnding = true;
       if (stream.stats) {
         const stats = Object.assign({}, stream.stats, { totalMs: performance.now() - stream.stats.startedAt });
         delete stats.startedAt;
         window.webkit?.messageHandlers?.streamStatisticsHandler?.postMessage(JSON.stringify(stats));
       }
       postStreamEvent('finished');
-      // Once the last words have faded in, draw the text without the fading spans.
-      stream.cleanUp = setTimeout(() => {
-        stream.cleanUp = 0;
-        stream.fades = [];
-        morphInto(renderMarkdownToElement(text));
-        reportHeight();
-        window.webkit?.messageHandlers?.renderedContentHandler?.postMessage(encodeBase64UTF8(text));
-      }, FRESH_FADE + 30);
+    };
+
+    // Draws the text as it was received, without the fading spans.
+    const endStream = () => {
+      const text = stream.pacer.target;
+      stream.isActive = false;
+      stream.isEnding = false;
+      stream.fades = [];
+      morphInto(renderMarkdownToElement(text));
+      reportHeight();
+      window.webkit?.messageHandlers?.renderedContentHandler?.postMessage(encodeBase64UTF8(text));
     };
 
     const streamFrame = (time) => {
       stream.frame = 0;
       if (!stream.isActive) return;
       const seconds = stream.lastFrameTime ? (time - stream.lastFrameTime) / 1000 : 1 / 60;
-      if (stream.stats) {
+      if (stream.stats && !stream.isEnding) {
         stream.stats.frames++;
         if (stream.lastFrameTime) stream.stats.longestFrameGapMs = Math.max(stream.stats.longestFrameGapMs, time - stream.lastFrameTime);
       }
       stream.lastFrameTime = time;
-      if (stream.pacer.advance(seconds) >= 0) drawStream(time);
+      const hasNewText = stream.pacer.advance(seconds) >= 0;
+      // Words that are fading in are drawn every frame, also while no new text is shown.
+      if (hasNewText || stream.fades.length) drawStream(time);
       if (stream.pacer.isEnded && stream.pacer.isCaughtUp) {
         if (!stream.hasShownText) drawStream(time); // an empty answer
         finishStream();
-      } else if (!stream.pacer.isCaughtUp) {
+        if (stream.fades.length) stream.frame = requestAnimationFrame(streamFrame);
+        else endStream();
+      } else if (!stream.pacer.isCaughtUp || stream.fades.length) {
         stream.frame = requestAnimationFrame(streamFrame);
       } else {
         stream.lastFrameTime = 0; // waiting for the network: the next text starts a new run of frames
@@ -395,12 +399,23 @@
 
     function cancelStream() {
       if (stream.frame) cancelAnimationFrame(stream.frame);
-      if (stream.cleanUp) clearTimeout(stream.cleanUp);
       stream.frame = 0;
-      stream.cleanUp = 0;
       stream.isActive = false;
+      stream.isEnding = false;
       stream.fades = [];
     }
+
+    // No frames while the page is not visible: what has arrived is shown at once, without fades.
+    const showStreamAtOnce = () => {
+      if (stream.frame) cancelAnimationFrame(stream.frame);
+      stream.frame = 0;
+      stream.pacer.flush();
+      stream.fades = [];
+      stream.showsAtOnce = true;
+      drawStream(performance.now());
+      stream.showsAtOnce = false;
+      if (stream.pacer.isEnded) { finishStream(); endStream(); }
+    };
 
     window.updateStreamingMarkdownBase64Encoded = (markdownContentBase64Encoded, isFinal) => {
       const text = decodeBase64UTF8(markdownContentBase64Encoded);
@@ -421,10 +436,7 @@
       }
       stream.pacer.receive(text, !!isFinal);
       if (document.hidden) {
-        // No frames while the page is not visible: show what has arrived at once.
-        stream.pacer.flush();
-        drawStream(performance.now());
-        if (stream.pacer.isEnded) finishStream();
+        showStreamAtOnce();
       } else if (!stream.frame) {
         stream.frame = requestAnimationFrame(streamFrame);
       }
@@ -432,9 +444,7 @@
 
     document.addEventListener('visibilitychange', () => {
       if (!document.hidden || !stream.isActive) return;
-      stream.pacer.flush();
-      drawStream(performance.now());
-      if (stream.pacer.isEnded) finishStream();
+      showStreamAtOnce();
     });
 
     // Clean HTML for the pasteboard: the same rendering, without the page's own controls.
