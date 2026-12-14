@@ -20,6 +20,7 @@ let package = Package(
             resources: [
                 .copy("Resources/template.html"),
                 .copy("Resources/markdown-it-bundle.js"),
+                .copy("Resources/markdown-streaming.js"),
                 .copy("Resources/default-macOS.css"),
                 .copy("Resources/default-iOS.css"),
                 .copy("Resources/github-markdown.css"),

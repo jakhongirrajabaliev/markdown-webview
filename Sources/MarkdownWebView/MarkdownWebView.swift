@@ -20,6 +20,10 @@ import WebKit
         let fontSize: CGFloat
         let highlights: [MarkdownHighlight]
         let tapHandler: ((Int?) -> Void)?
+        /// `true` while `markdownContent` is an answer that is still arriving.
+        let isStreaming: Bool
+        let streamEventHandler: ((MarkdownStreamEvent) -> Void)?
+        let streamStatisticsHandler: (([String: Double]) -> Void)?
         let loggingTag = String(
             (0..<5).map { _ in
                 "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789".randomElement()!
@@ -51,6 +55,15 @@ import WebKit
                 let script = try? String(contentsOf: scriptFileURL)
             else {
                 print("Failed to load markdown-it-bundle.js")
+                return ""
+            }
+
+            guard
+                let streamingScriptFileURL = Bundle.module.url(
+                    forResource: "markdown-streaming", withExtension: "js"),
+                let streamingScript = try? String(contentsOf: streamingScriptFileURL)
+            else {
+                print("Failed to load markdown-streaming.js")
                 return ""
             }
 
@@ -90,6 +103,7 @@ import WebKit
 
             let htmlString =
                 templateString
+                .replacingOccurrences(of: "PLACEHOLDER_STREAMING_SCRIPT", with: streamingScript)
                 .replacingOccurrences(of: "PLACEHOLDER_SCRIPT", with: script)
                 .replacingOccurrences(
                     of: "PLACEHOLDER_STYLESHEET",
@@ -103,21 +117,31 @@ import WebKit
 
         /// - Parameter highlights: Ranges of `markdownContent` (the markdown source) to draw
         ///   in another color, e.g. mistakes. The formatting of the text is kept.
+        /// - Parameter isStreaming: Pass `true` while `markdownContent` is an answer that is
+        ///   still arriving and grows from update to update, and `false` once it is complete.
+        ///   While it is `true` the text is shown a few words per frame, its open Markdown (a
+        ///   `**` without its closing pair, a table without its `| --- |` row) is drawn as what
+        ///   it is going to be, and new words fade in. Highlights are not drawn until the
+        ///   text is complete.
         public init(
             _ markdownContent: String,
             customStylesheet: String? = nil,
             fontSize: CGFloat = 15,
             highlights: [MarkdownHighlight] = [],
+            isStreaming: Bool = false,
             enableBenchmarking: Bool = false
         ) {
             self.markdownContent = markdownContent
             self.customStylesheet = customStylesheet
             self.fontSize = fontSize
             self.highlights = highlights
+            self.isStreaming = isStreaming
             self.enableBenchmarking = enableBenchmarking
             linkActivationHandler = nil
             renderedContentHandler = nil
             tapHandler = nil
+            streamEventHandler = nil
+            streamStatisticsHandler = nil
         }
 
         init(
@@ -125,18 +149,24 @@ import WebKit
             customStylesheet: String?,
             fontSize: CGFloat = 15,
             highlights: [MarkdownHighlight] = [],
+            isStreaming: Bool = false,
             linkActivationHandler: ((URL) -> Void)?,
             renderedContentHandler: ((String) -> Void)?,
             tapHandler: ((Int?) -> Void)? = nil,
+            streamEventHandler: ((MarkdownStreamEvent) -> Void)? = nil,
+            streamStatisticsHandler: (([String: Double]) -> Void)? = nil,
             enableBenchmarking: Bool
         ) {
             self.markdownContent = markdownContent
             self.customStylesheet = customStylesheet
             self.fontSize = fontSize
             self.highlights = highlights
+            self.isStreaming = isStreaming
             self.linkActivationHandler = linkActivationHandler
             self.renderedContentHandler = renderedContentHandler
             self.tapHandler = tapHandler
+            self.streamEventHandler = streamEventHandler
+            self.streamStatisticsHandler = streamStatisticsHandler
             self.enableBenchmarking = enableBenchmarking
         }
 
@@ -163,11 +193,8 @@ import WebKit
             platformView.evaluateJavaScript(js, completionHandler: nil)
             
             // Only update content if it changed
-            if platformView.lastMarkdownContent != markdownContent
-                || platformView.lastHighlights != highlights
-            {
-                platformView.updateMarkdownContent(markdownContent, highlights: highlights)
-            }
+            platformView.updateMarkdownContent(
+                markdownContent, highlights: highlights, isStreaming: isStreaming)
         }
 
         #if os(macOS)
@@ -179,7 +206,8 @@ import WebKit
                 context.coordinator.parent = self
                 context.coordinator.updateTapHandling()
                 uiView.fontSize = fontSize  // Use uiView instead of platformView
-                uiView.updateMarkdownContent(markdownContent, highlights: highlights)
+                uiView.updateMarkdownContent(
+                    markdownContent, highlights: highlights, isStreaming: isStreaming)
             }
         #endif
 
@@ -187,9 +215,12 @@ import WebKit
             .init(
                 markdownContent, customStylesheet: customStylesheet,
                 fontSize: fontSize, highlights: highlights,
+                isStreaming: isStreaming,
                 linkActivationHandler: linkActivationHandler,
                 renderedContentHandler: renderedContentHandler,
                 tapHandler: tapHandler,
+                streamEventHandler: streamEventHandler,
+                streamStatisticsHandler: streamStatisticsHandler,
                 enableBenchmarking: enableBenchmarking)
         }
 
@@ -197,9 +228,12 @@ import WebKit
             .init(
                 markdownContent, customStylesheet: customStylesheet,
                 fontSize: fontSize, highlights: highlights,
+                isStreaming: isStreaming,
                 linkActivationHandler: linkActivationHandler,
                 renderedContentHandler: renderedContentHandler,
                 tapHandler: tapHandler,
+                streamEventHandler: streamEventHandler,
+                streamStatisticsHandler: streamStatisticsHandler,
                 enableBenchmarking: enableBenchmarking)
         }
 
@@ -209,11 +243,68 @@ import WebKit
             .init(
                 markdownContent, customStylesheet: customStylesheet,
                 fontSize: fontSize, highlights: highlights,
+                isStreaming: isStreaming,
                 linkActivationHandler: linkActivationHandler,
                 renderedContentHandler: renderedContentHandler,
                 tapHandler: tapHandler,
+                streamEventHandler: streamEventHandler,
+                streamStatisticsHandler: streamStatisticsHandler,
                 enableBenchmarking: enableBenchmarking)
         }
+
+        /// Calls `streamEventHandler` when the first words of a streamed text are on screen
+        /// and when all of it is. See `MarkdownStreamEvent`.
+        public func onStreamEvent(_ streamEventHandler: @escaping (MarkdownStreamEvent) -> Void) -> Self {
+            .init(
+                markdownContent, customStylesheet: customStylesheet,
+                fontSize: fontSize, highlights: highlights,
+                isStreaming: isStreaming,
+                linkActivationHandler: linkActivationHandler,
+                renderedContentHandler: renderedContentHandler,
+                tapHandler: tapHandler,
+                streamEventHandler: streamEventHandler,
+                streamStatisticsHandler: streamStatisticsHandler,
+                enableBenchmarking: enableBenchmarking)
+        }
+
+        /// Calls the handler once per streamed text with what the page measured while showing
+        /// it: `frames`, `redraws`, `redrawMs`, `longestRedrawMs`, `longestFrameGapMs`,
+        /// `firstRedrawAtMs`, `totalMs`. For checking the pace and the cost on a device.
+        public func onStreamStatistics(_ streamStatisticsHandler: @escaping ([String: Double]) -> Void) -> Self {
+            .init(
+                markdownContent, customStylesheet: customStylesheet,
+                fontSize: fontSize, highlights: highlights,
+                isStreaming: isStreaming,
+                linkActivationHandler: linkActivationHandler,
+                renderedContentHandler: renderedContentHandler,
+                tapHandler: tapHandler,
+                streamEventHandler: streamEventHandler,
+                streamStatisticsHandler: streamStatisticsHandler,
+                enableBenchmarking: enableBenchmarking)
+        }
+
+        /// Loads the page once in a web view that is never shown, so that the first real
+        /// `MarkdownWebView` does not pay for starting WebKit's processes and compiling the
+        /// parser. The first web view of an app needs about a second for that, later ones a
+        /// fraction of it. Call it when a screen appears from which an answer can be asked.
+        public static func warmUp() {
+            #if os(iOS)
+                guard warmUpView == nil, !didWarmUp else { return }
+                didWarmUp = true
+                let view = WKWebView(frame: .zero, configuration: WKWebViewConfiguration())
+                warmUpView = view
+                view.loadHTMLString(
+                    precompiledHTML.replacingOccurrences(of: "CUSTOM_STYLE_PLACEHOLDER", with: ""),
+                    baseURL: nil)
+                // The page needs no result: once it had time to load, the view can go.
+                DispatchQueue.main.asyncAfter(deadline: .now() + 5) { warmUpView = nil }
+            #endif
+        }
+
+        #if os(iOS)
+            private static var warmUpView: WKWebView?
+            private static var didWarmUp = false
+        #endif
 
         public class Coordinator: NSObject, WKNavigationDelegate, WKScriptMessageHandler,
             PlatformGestureRecognizerDelegate
@@ -272,6 +363,8 @@ import WebKit
                 userContentController.add(self, name: "sizeChangeHandler")
                 userContentController.add(self, name: "renderedContentHandler")
                 userContentController.add(self, name: "copyToPasteboard")
+                userContentController.add(self, name: "streamEventHandler")
+                userContentController.add(self, name: "streamStatisticsHandler")
                 if parent.enableBenchmarking {
                     userContentController.add(self, name: "consoleLogHandler")
                 }
@@ -340,9 +433,11 @@ import WebKit
                 // was still loading were only stored, never executed.
                 let view = webView as! CustomWebView
                 if view.hasPendingContent {
-                    view.updateMarkdownContent(view.lastMarkdownContent, highlights: view.lastHighlights)
+                    view.drawStoredContent()
                 } else {
-                    view.updateMarkdownContent(parent.markdownContent, highlights: parent.highlights)
+                    view.updateMarkdownContent(
+                        parent.markdownContent, highlights: parent.highlights,
+                        isStreaming: parent.isStreaming)
                 }
             }
 
@@ -398,6 +493,19 @@ import WebKit
                     else { return }
                     renderedContentHandler(MarkdownHighlightMarkers.strip(renderedContent))
 
+                case "streamEventHandler":
+                    guard let name = message.body as? String,
+                        let event = MarkdownStreamEvent(rawValue: name)
+                    else { return }
+                    parent.streamEventHandler?(event)
+
+                case "streamStatisticsHandler":
+                    guard let handler = parent.streamStatisticsHandler,
+                        let json = message.body as? String, let data = json.data(using: .utf8),
+                        let values = try? JSONSerialization.jsonObject(with: data) as? [String: Double]
+                    else { return }
+                    handler(values)
+
                 case "copyToPasteboard":
                     guard let base64EncodedString = message.body as? String else { return }
                     base64EncodedString.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -441,6 +549,14 @@ import WebKit
             var lastMarkdownContent: String = ""
             var lastHighlights: [MarkdownHighlight] = []
             var hasPendingContent = false
+            private var lastIsStreaming = false
+            private var drawnFontSize: CGFloat = 0
+            /// The page was given a stream and not yet its last text.
+            private var isStreamOpen = false
+            private var lastStreamSend: CFTimeInterval = 0
+            private var isStreamSendScheduled = false
+            /// A stream is handed to the page at most this often; the page itself shows it frame by frame.
+            private static let streamSendInterval: CFTimeInterval = 1.0 / 30
             override public var intrinsicContentSize: CGSize {
                 .init(width: super.intrinsicContentSize.width, height: contentHeight)
             }
@@ -498,29 +614,103 @@ import WebKit
             #endif
 
             func updateMarkdownContent(
-                _ markdownContent: String, highlights: [MarkdownHighlight] = []
+                _ markdownContent: String, highlights: [MarkdownHighlight] = [],
+                isStreaming: Bool = false
             ) {
+                // SwiftUI updates the view for many reasons; the page is only called when
+                // something it draws has changed.
+                let isSame = markdownContent == lastMarkdownContent && highlights == lastHighlights
+                    && isStreaming == lastIsStreaming && fontSize == drawnFontSize
+                guard !isSame || hasPendingContent else { return }
                 lastMarkdownContent = markdownContent
                 lastHighlights = highlights
+                lastIsStreaming = isStreaming
                 // Page still loading: window.updateWithMarkdownContentBase64Encoded is undefined,
                 // so defer until didFinish instead of silently dropping this update.
                 if isLoading {
                     hasPendingContent = true
                     return
                 }
+                drawStoredContent()
+            }
+
+            /// Hands the last content given to `updateMarkdownContent` to the page.
+            func drawStoredContent() {
+                guard !isLoading else {
+                    hasPendingContent = true
+                    return
+                }
                 hasPendingContent = false
+                if lastIsStreaming {
+                    sendStream(isFinal: false)
+                } else if isStreamOpen {
+                    sendStream(isFinal: true)
+                } else {
+                    drawWholeContent()
+                }
+            }
+
+            /// A stream delivers text far more often than the screen is drawn (GA's backend:
+            /// about 165 pieces a second), so the pieces of one interval go to the page in one call.
+            private func sendStream(isFinal: Bool) {
+                if isFinal {
+                    callStreamUpdate(isFinal: true)
+                    return
+                }
+                isStreamOpen = true
+                let wait = lastStreamSend + Self.streamSendInterval - CACurrentMediaTime()
+                if wait <= 0 {
+                    callStreamUpdate(isFinal: false)
+                } else if !isStreamSendScheduled {
+                    isStreamSendScheduled = true
+                    DispatchQueue.main.asyncAfter(deadline: .now() + wait) { [weak self] in
+                        guard let self, self.isStreamSendScheduled else { return }
+                        // The stream may have ended meanwhile: its last text has been sent then.
+                        if self.isStreamOpen, self.lastIsStreaming, !self.isLoading {
+                            self.callStreamUpdate(isFinal: false)
+                        }
+                        self.isStreamSendScheduled = false
+                    }
+                }
+            }
+
+            private func callStreamUpdate(isFinal: Bool) {
+                guard
+                    let markdownContentBase64Encoded = lastMarkdownContent.data(using: .utf8)?
+                        .base64EncodedString()
+                else { return }
+                lastStreamSend = CACurrentMediaTime()
+                isStreamSendScheduled = false
+                if isFinal { isStreamOpen = false }
+                drawnFontSize = fontSize
+                let js = """
+                    document.getElementById('markdown-rendered').style.fontSize = fontSize + 'px';
+                    window.updateStreamingMarkdownBase64Encoded(content, isFinal);
+                    """
+                callAsyncJavaScript(
+                    js,
+                    arguments: [
+                        "fontSize": Double(fontSize),
+                        "content": markdownContentBase64Encoded,
+                        "isFinal": isFinal,
+                    ],
+                    in: nil, in: .page, completionHandler: nil)
+            }
+
+            private func drawWholeContent() {
                 // Highlights travel inside the markdown as invisible markers (see MarkdownHighlight).
                 let annotatedContent = MarkdownHighlightMarkers.annotate(
-                    markdownContent, with: highlights)
+                    lastMarkdownContent, with: lastHighlights)
                 guard
                     let markdownContentBase64Encoded = annotatedContent.data(using: .utf8)?
                         .base64EncodedString()
                 else { return }
-                let highlightColors: [[String: String]] = highlights.map { highlight in
+                let highlightColors: [[String: String]] = lastHighlights.map { highlight in
                     var color = ["light": highlight.color]
                     if let darkColor = highlight.darkColor { color["dark"] = darkColor }
                     return color
                 }
+                drawnFontSize = fontSize
 
                 // First update the font size
                 let js = """
@@ -538,6 +728,15 @@ import WebKit
                     in: nil, in: .page, completionHandler: nil)
             }
         }
+    }
+
+    /// What the page reports about a text that is shown with `isStreaming`.
+    public enum MarkdownStreamEvent: String {
+        /// The first words are on screen: the moment to take a loading indicator away.
+        case firstText
+        /// All of the text is on screen. This is a little after the last update, because the
+        /// text is shown at a steady pace.
+        case finished
     }
 
     #if os(iOS)

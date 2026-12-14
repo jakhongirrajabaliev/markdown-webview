@@ -32,6 +32,7 @@
     console.time('Script Loading - Placeholder');
   </script>
   <script>PLACEHOLDER_SCRIPT</script>
+  <script>PLACEHOLDER_STREAMING_SCRIPT</script>
   <script>console.timeEnd('Script Loading - Placeholder');</script>
   <style>
     PLACEHOLDER_STYLESHEET
@@ -95,6 +96,22 @@
     @media (prefers-color-scheme: dark) {
       .mdwv-hl {
         color: var(--mdwv-hl-dark, var(--mdwv-hl-light));
+      }
+    }
+
+    /* Words added by a stream fade in (see the Streaming part of the script). */
+    @keyframes mdwv-fresh {
+      from { opacity: 0; }
+      to { opacity: 1; }
+    }
+
+    .mdwv-fresh {
+      animation: mdwv-fresh 200ms ease-out both;
+    }
+
+    @media (prefers-reduced-motion: reduce) {
+      .mdwv-fresh {
+        animation: none;
       }
     }
   </style>
@@ -188,6 +205,7 @@
     };
 
     window.updateWithMarkdownContentBase64Encoded = (markdownContentBase64Encoded, highlightColors) => {
+      cancelStream();
       console.time('Markdown Processing - Decoding');
       const markdownContent = decodeBase64UTF8(markdownContentBase64Encoded);
       console.timeEnd('Markdown Processing - Decoding');
@@ -212,6 +230,213 @@
       window.webkit.messageHandlers.renderedContentHandler.postMessage(markdownContentBase64Encoded);
     };
 
+    // ---- Streaming -------------------------------------------------------------------------------
+    // While an answer is arriving, Swift sends the text received so far with
+    // `updateStreamingMarkdownBase64Encoded(text, isFinal)`. The page does not draw it as it comes:
+    //  - it shows it a few words per frame, at a steady pace that follows the network (`pacer`),
+    //    because the network delivers text in bursts;
+    //  - it completes the Markdown that is still open in the shown part (`heal`), so a table is a
+    //    table from its first cell and an opened ** never shows as two stars;
+    //  - it fades in the words it adds.
+    // The last call (isFinal) shows what is left and then draws the text exactly as it was received.
+    const FRESH_FADE = 200; // ms, the length of the `mdwv-fresh` animation
+    const stream = {
+      pacer: window.MarkdownStreaming.createPacer(),
+      isActive: false,
+      frame: 0,
+      lastFrameTime: 0,
+      fades: [],            // { start, end, born }: ranges of the visible text that are fading in
+      visibleLength: 0,
+      hasShownText: false,
+      cleanUp: 0,
+      reportedHeight: 0,
+      stats: null,
+    };
+    // Numbers of one stream as the page saw it, handed to the app when the stream is done:
+    // how many frames it got, how long the redraws took, the longest wait between two frames.
+    const newStreamStats = () => ({ startedAt: performance.now(), frames: 0, redraws: 0, redrawMs: 0, longestRedrawMs: 0, longestFrameGapMs: 0, firstRedrawAtMs: -1 });
+    const prefersReducedMotion = window.matchMedia('(prefers-reduced-motion: reduce)');
+    const postStreamEvent = (name) => window.webkit?.messageHandlers?.streamEventHandler?.postMessage(name);
+    const encodeBase64UTF8 = (text) => btoa(unescape(encodeURIComponent(text)));
+
+    const morphInto = (element) => {
+      window.morphdom(markdownRenderedElement, element, {
+        // The fading spans carry an id, so a span stays the same element from frame to frame and
+        // its animation runs on; only a span that is new starts from the delay written for it.
+        onBeforeElUpdated: function (fromEl, toEl) {
+          if (toEl.classList.contains('mdwv-fresh') && fromEl.classList.contains('mdwv-fresh')) {
+            toEl.setAttribute('style', fromEl.getAttribute('style') || '');
+          }
+          return !fromEl.isEqualNode(toEl);
+        },
+        childrenOnly: true
+      });
+    };
+
+    // Wraps the text that was added in the last FRESH_FADE ms in fading spans. A list item, a
+    // table row or a quote that is new as a whole fades as a whole, so that its bullet, its lines
+    // or its bar do not show before its words.
+    const FADES_WHOLE = 'li, tr, blockquote';
+    const markFreshText = (root, now) => {
+      const walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT);
+      const nodes = [];
+      const blockStarts = new Map(); // a block that fades as a whole -> where its text begins
+      let length = 0;
+      while (walker.nextNode()) {
+        const node = walker.currentNode;
+        // White space between blocks is not text (a span there would become a table cell);
+        // highlighted code and formulas keep their own markup.
+        if (!node.nodeValue.trim() || node.parentElement.closest('pre, .katex, button')) continue;
+        nodes.push([node, length]);
+        for (let block = node.parentElement.closest(FADES_WHOLE); block; block = block.parentElement.closest(FADES_WHOLE)) {
+          if (!blockStarts.has(block)) blockStarts.set(block, length);
+        }
+        length += node.nodeValue.length;
+      }
+      if (length > stream.visibleLength) stream.fades.push({ start: stream.visibleLength, end: length, born: now });
+      stream.visibleLength = length;
+      stream.fades = stream.fades.filter(fade => now - fade.born < FRESH_FADE && fade.start < length);
+      if (!stream.fades.length || prefersReducedMotion.matches) return;
+
+      for (const [block, start] of blockStarts) {
+        const fade = stream.fades.find(candidate => candidate.start <= start && start < candidate.end);
+        if (!fade) continue;
+        block.classList.add('mdwv-fresh');
+        block.style.animationDelay = `-${Math.max(0, Math.round(now - fade.born))}ms`;
+      }
+
+      const firstFresh = stream.fades[0].start;
+      for (const [node, offset] of nodes) {
+        const text = node.nodeValue;
+        const end = offset + text.length;
+        if (end <= firstFresh) continue;
+        const fragment = document.createDocumentFragment();
+        let cursor = offset;
+        for (const fade of stream.fades) {
+          const from = Math.max(fade.start, offset);
+          const to = Math.min(fade.end, end);
+          if (from >= to) continue;
+          if (from > cursor) fragment.appendChild(document.createTextNode(text.slice(cursor - offset, from - offset)));
+          const span = document.createElement('span');
+          span.className = 'mdwv-fresh';
+          span.id = `mdwv-fresh-${Math.round(fade.born)}-${from}`;
+          span.style.animationDelay = `-${Math.max(0, Math.round(now - fade.born))}ms`;
+          span.textContent = text.slice(from - offset, to - offset);
+          fragment.appendChild(span);
+          cursor = to;
+        }
+        if (cursor === offset) continue;
+        if (cursor < end) fragment.appendChild(document.createTextNode(text.slice(cursor - offset)));
+        node.parentNode.replaceChild(fragment, node);
+      }
+    };
+
+    const drawStream = (now) => {
+      const drawStarted = performance.now();
+      const pacer = stream.pacer;
+      const isWhole = pacer.isEnded && pacer.isCaughtUp;
+      const shownText = pacer.target.slice(0, pacer.shown);
+      // The whole text is drawn as it was received; a part of it has its open Markdown completed.
+      const element = renderMarkdownToElement(isWhole ? shownText : window.MarkdownStreaming.heal(shownText));
+      markFreshText(element, now);
+      morphInto(element);
+      if (stream.stats) {
+        const took = performance.now() - drawStarted;
+        if (stream.stats.firstRedrawAtMs < 0) stream.stats.firstRedrawAtMs = drawStarted - stream.stats.startedAt;
+        stream.stats.redraws++;
+        stream.stats.redrawMs += took;
+        stream.stats.longestRedrawMs = Math.max(stream.stats.longestRedrawMs, took);
+      }
+      if (!stream.hasShownText && stream.visibleLength > 0) {
+        stream.hasShownText = true;
+        // After the frame that puts the first words on screen: the app hides its loading indicator.
+        requestAnimationFrame(() => postStreamEvent('firstText'));
+      }
+    };
+
+    const finishStream = () => {
+      const text = stream.pacer.target;
+      stream.isActive = false;
+      if (stream.stats) {
+        const stats = Object.assign({}, stream.stats, { totalMs: performance.now() - stream.stats.startedAt });
+        delete stats.startedAt;
+        window.webkit?.messageHandlers?.streamStatisticsHandler?.postMessage(JSON.stringify(stats));
+      }
+      postStreamEvent('finished');
+      // Once the last words have faded in, draw the text without the fading spans.
+      stream.cleanUp = setTimeout(() => {
+        stream.cleanUp = 0;
+        stream.fades = [];
+        morphInto(renderMarkdownToElement(text));
+        reportHeight();
+        window.webkit?.messageHandlers?.renderedContentHandler?.postMessage(encodeBase64UTF8(text));
+      }, FRESH_FADE + 30);
+    };
+
+    const streamFrame = (time) => {
+      stream.frame = 0;
+      if (!stream.isActive) return;
+      const seconds = stream.lastFrameTime ? (time - stream.lastFrameTime) / 1000 : 1 / 60;
+      if (stream.stats) {
+        stream.stats.frames++;
+        if (stream.lastFrameTime) stream.stats.longestFrameGapMs = Math.max(stream.stats.longestFrameGapMs, time - stream.lastFrameTime);
+      }
+      stream.lastFrameTime = time;
+      if (stream.pacer.advance(seconds) >= 0) drawStream(time);
+      if (stream.pacer.isEnded && stream.pacer.isCaughtUp) {
+        if (!stream.hasShownText) drawStream(time); // an empty answer
+        finishStream();
+      } else if (!stream.pacer.isCaughtUp) {
+        stream.frame = requestAnimationFrame(streamFrame);
+      } else {
+        stream.lastFrameTime = 0; // waiting for the network: the next text starts a new run of frames
+      }
+    };
+
+    function cancelStream() {
+      if (stream.frame) cancelAnimationFrame(stream.frame);
+      if (stream.cleanUp) clearTimeout(stream.cleanUp);
+      stream.frame = 0;
+      stream.cleanUp = 0;
+      stream.isActive = false;
+      stream.fades = [];
+    }
+
+    window.updateStreamingMarkdownBase64Encoded = (markdownContentBase64Encoded, isFinal) => {
+      const text = decodeBase64UTF8(markdownContentBase64Encoded);
+      // A stream only grows. Text that does not continue what is shown is another answer (a retry).
+      const isAnotherAnswer = stream.isActive
+        && !text.startsWith(stream.pacer.target.slice(0, stream.pacer.shown));
+      if (!stream.isActive || isAnotherAnswer) {
+        // A new answer: what the page showed before does not belong to it.
+        cancelStream();
+        stream.pacer.reset();
+        stream.isActive = true;
+        stream.visibleLength = 0;
+        stream.hasShownText = false;
+        stream.lastFrameTime = 0;
+        stream.reportedHeight = 0;
+        stream.stats = newStreamStats();
+        markdownRenderedElement.replaceChildren();
+      }
+      stream.pacer.receive(text, !!isFinal);
+      if (document.hidden) {
+        // No frames while the page is not visible: show what has arrived at once.
+        stream.pacer.flush();
+        drawStream(performance.now());
+        if (stream.pacer.isEnded) finishStream();
+      } else if (!stream.frame) {
+        stream.frame = requestAnimationFrame(streamFrame);
+      }
+    };
+
+    document.addEventListener('visibilitychange', () => {
+      if (!document.hidden || !stream.isActive) return;
+      stream.pacer.flush();
+      drawStream(performance.now());
+      if (stream.pacer.isEnded) finishStream();
+    });
+
     // Clean HTML for the pasteboard: the same rendering, without the page's own controls.
     window.renderMarkdownToHTMLBase64Encoded = (markdownContentBase64Encoded) => {
       const element = renderMarkdownToElement(decodeBase64UTF8(markdownContentBase64Encoded));
@@ -231,8 +456,16 @@
     };
 
     console.time('Script Execution - Resize Observer');
+    // While a stream is shown the reported height only grows: a block that gets a little shorter
+    // for a frame (a wide table column settling) must not make the app's layout jump.
+    function reportHeight(height) {
+      if (height === undefined) height = markdownRenderedElement.getBoundingClientRect().height;
+      if (stream.isActive && height < stream.reportedHeight) return;
+      stream.reportedHeight = height;
+      window.webkit.messageHandlers.sizeChangeHandler.postMessage(height);
+    }
     const resizeObserver = new ResizeObserver(entries => {
-      window.webkit.messageHandlers.sizeChangeHandler.postMessage(entries[0].borderBoxSize[0].blockSize);
+      reportHeight(entries[0].borderBoxSize[0].blockSize);
     });
     resizeObserver.observe(markdownRenderedElement);
     console.timeEnd('Script Execution - Resize Observer');
